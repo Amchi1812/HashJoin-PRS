@@ -1,0 +1,149 @@
+=== VERIFIKACIJA TACNOSTI SVIH VARIJANTI ===
+=== POKRETANJE TESTOVA TACNOSTI  ===
+[TEST] 1. Prazna tabela R: PROSAO | Pronadjeno parova: 0 | HashJoin vrijeme: 0 ms
+[TEST] 2. Prazna tabela S: PROSAO | Pronadjeno parova: 0 | HashJoin vrijeme: 0 ms
+[TEST] 3. Nepostojeci kljucevi (0 poklapanja): PROSAO | Pronadjeno parova: 0 | HashJoin vrijeme: 0.021875 ms
+[TEST] 4. 100% duplikati (200 x 300 = 60.000 parova): PROSAO | Pronadjeno parova: 60000 | HashJoin vrijeme: 0.378042 ms
+[TEST] 5. Uniformni skup (5k x 20k): PROSAO | Pronadjeno parova: 40277 | HashJoin vrijeme: 0.579917 ms
+[TEST] 6. Obrnute velicine (R vece od S: 15k x 3k): PROSAO | Pronadjeno parova: 15085 | HashJoin vrijeme: 0.276625 ms
+[TEST] 7. Skewed / Zipfian skup (5k x 20k): PROSAO | Pronadjeno parova: 7184958 | HashJoin vrijeme: 44.454 ms
+============================================
+SVI TESTOVI SU USPJESNO PROSLI!
+
+[TEST] Open Addressing (10k x 40k): PROSAO
+[TEST] Paralelne verzije (1 niti): Shared=PROSAO | Partitioned=PROSAO | Taskovi=PROSAO | Taskovi+SIMD=PROSAO
+[TEST] Paralelne verzije (2 niti): Shared=PROSAO | Partitioned=PROSAO | Taskovi=PROSAO | Taskovi+SIMD=PROSAO
+[TEST] Paralelne verzije (4 niti): Shared=PROSAO | Partitioned=PROSAO | Taskovi=PROSAO | Taskovi+SIMD=PROSAO
+[TEST] Paralelne verzije (8 niti): Shared=PROSAO | Partitioned=PROSAO | Taskovi=PROSAO | Taskovi+SIMD=PROSAO
+[TEST] Taskovi na Zipf skupu (2 niti, 13 podijeljenih particija): PROSAO
+[TEST] Taskovi+SIMD na Zipf skupu (2 niti, 13 podijeljenih particija): PROSAO
+[TEST] Taskovi na Zipf skupu (8 niti, 13 podijeljenih particija): PROSAO
+[TEST] Taskovi+SIMD na Zipf skupu (8 niti, 13 podijeljenih particija): PROSAO
+============================================
+
+=== EKSPERIMENT 1: NESTED LOOP vs. SEQ HASH JOIN ===
+Skup (5000 x 20000) | Parova: 20186
+  Nested Loop Join : 35.03 ms
+  Seq Hash Join    : 0.39 ms (Build: 0.00 ms, Probe: 0.38 ms)
+  Ubrzanje         : 89.73x
+
+Skup (15000 x 50000) | Parova: 50336
+  Nested Loop Join : 245.87 ms
+  Seq Hash Join    : 1.45 ms (Build: 0.01 ms, Probe: 1.43 ms)
+  Ubrzanje         : 170.15x
+
+Skup (30000 x 100000) | Parova: 100165
+  Nested Loop Join : 960.97 ms
+  Seq Hash Join    : 2.93 ms (Build: 0.03 ms, Probe: 2.90 ms)
+  Ubrzanje         : 327.62x
+
+=== EKSPERIMENT 2: FLAT CHAINING vs. OPEN ADDRESSING ===
+Scenario: Uniformni (1M x 5M) | Parova: 4999855
+  Flat Chaining   -> Ukupno: 254.27 ms (Build: 2.08 ms, Probe: 252.05 ms)
+  Open Addressing -> Ukupno: 456.28 ms (Build: 24.34 ms, Probe: 431.05 ms)
+
+Scenario: Skewed / Zipfian 0.9 (50k x 200k) | Parova: 76791493
+  Flat Chaining   -> Ukupno: 1843.05 ms (Build: 0.05 ms, Probe: 1842.97 ms)
+  Open Addressing -> Ukupno: 1698.36 ms (Build: 16.25 ms, Probe: 1681.77 ms)
+
+=== EKSPERIMENT 3: PARALELNO SKALIRANJE (VARIJANTA A vs. VARIJANTA B) ===
+Scenario: Uniformni (1M x 5M) | Parova: 4999855
+  Seq Baseline    -> Ukupno: 284.02 ms
+
+  Niti: 1
+    [A] Shared Table      -> Ukupno: 324.72 ms | Speedup: 0.87x | Efikasnost: 87.47%
+    [B] Partitioned Radix -> Ukupno: 165.56 ms (Part: 17.88 ms, Build: 1.06 ms, Probe: 138.83 ms) | Speedup: 1.72x | Efikasnost: 171.56%
+  Niti: 2
+    [A] Shared Table      -> Ukupno: 157.64 ms | Speedup: 1.80x | Efikasnost: 90.08%
+    [B] Partitioned Radix -> Ukupno: 92.31 ms (Part: 13.84 ms, Build: 0.59 ms, Probe: 71.15 ms) | Speedup: 3.08x | Efikasnost: 153.85%
+  Niti: 4
+    [A] Shared Table      -> Ukupno: 88.25 ms | Speedup: 3.22x | Efikasnost: 80.46%
+    [B] Partitioned Radix -> Ukupno: 53.58 ms (Part: 10.18 ms, Build: 0.42 ms, Probe: 38.22 ms) | Speedup: 5.30x | Efikasnost: 132.53%
+  Niti: 8
+    [A] Shared Table      -> Ukupno: 72.98 ms | Speedup: 3.89x | Efikasnost: 48.65%
+    [B] Partitioned Radix -> Ukupno: 39.57 ms (Part: 10.25 ms, Build: 0.38 ms, Probe: 24.23 ms) | Speedup: 7.18x | Efikasnost: 89.73%
+
+Scenario: Skewed / Zipfian 1.1 (15k x 60k) | Parova: 33589707
+  Seq Baseline    -> Ukupno: 347.95 ms
+
+  Niti: 1
+    [A] Shared Table      -> Ukupno: 727.53 ms | Speedup: 0.48x | Efikasnost: 47.83%
+    [B] Partitioned Radix -> Ukupno: 716.36 ms (Part: 0.23 ms, Build: 0.09 ms, Probe: 415.18 ms) | Speedup: 0.49x | Efikasnost: 48.57%
+  Niti: 2
+    [A] Shared Table      -> Ukupno: 776.42 ms | Speedup: 0.45x | Efikasnost: 22.41%
+    [B] Partitioned Radix -> Ukupno: 669.00 ms (Part: 0.77 ms, Build: 0.08 ms, Probe: 379.56 ms) | Speedup: 0.52x | Efikasnost: 26.01%
+  Niti: 4
+    [A] Shared Table      -> Ukupno: 700.50 ms | Speedup: 0.50x | Efikasnost: 12.42%
+    [B] Partitioned Radix -> Ukupno: 640.05 ms (Part: 0.37 ms, Build: 0.06 ms, Probe: 340.20 ms) | Speedup: 0.54x | Efikasnost: 13.59%
+  Niti: 8
+    [A] Shared Table      -> Ukupno: 352.16 ms | Speedup: 0.99x | Efikasnost: 12.35%
+    [B] Partitioned Radix -> Ukupno: 648.51 ms (Part: 0.48 ms, Build: 0.03 ms, Probe: 349.08 ms) | Speedup: 0.54x | Efikasnost: 6.71%
+
+=== EKSPERIMENT 4: OMP FOR (VARIJANTA B) vs. OMP TASK (VARIJANTA C) ===
+Scenario: Uniformni (1M x 5M) | Parova: 4999855
+  Seq Baseline -> Ukupno: 227.07 ms
+  Niti: 1
+    [B] omp for         -> Ukupno: 179.43 ms | Speedup: 1.27x
+    [C] omp task        -> Ukupno: 169.32 ms (Part: 18.09 ms, Join: 144.38 ms, Merge: 6.85 ms; taskova: 64, podijeljenih particija: 0) | Speedup: 1.34x
+    [C] samo COUNT(*)   -> Ukupno: 160.34 ms | Speedup: 1.42x
+  Niti: 2
+    [B] omp for         -> Ukupno: 92.66 ms | Speedup: 2.45x
+    [C] omp task        -> Ukupno: 100.81 ms (Part: 14.67 ms, Join: 79.98 ms, Merge: 6.16 ms; taskova: 64, podijeljenih particija: 0) | Speedup: 2.25x
+    [C] samo COUNT(*)   -> Ukupno: 81.73 ms | Speedup: 2.78x
+  Niti: 4
+    [B] omp for         -> Ukupno: 53.89 ms | Speedup: 4.21x
+    [C] omp task        -> Ukupno: 60.01 ms (Part: 10.94 ms, Join: 42.90 ms, Merge: 6.17 ms; taskova: 64, podijeljenih particija: 0) | Speedup: 3.78x
+    [C] samo COUNT(*)   -> Ukupno: 50.61 ms | Speedup: 4.49x
+  Niti: 8
+    [B] omp for         -> Ukupno: 45.79 ms | Speedup: 4.96x
+    [C] omp task        -> Ukupno: 49.05 ms (Part: 10.96 ms, Join: 31.84 ms, Merge: 6.25 ms; taskova: 64, podijeljenih particija: 0) | Speedup: 4.63x
+    [C] samo COUNT(*)   -> Ukupno: 40.90 ms | Speedup: 5.55x
+
+Scenario: Skewed / Zipfian 1.1 (15k x 60k) | Parova: 33589707
+  Seq Baseline -> Ukupno: 178.56 ms
+  Niti: 1
+    [B] omp for         -> Ukupno: 371.87 ms | Speedup: 0.48x
+    [C] omp task        -> Ukupno: 310.46 ms (Part: 0.25 ms, Join: 158.98 ms, Merge: 151.23 ms; taskova: 64, podijeljenih particija: 0) | Speedup: 0.58x
+    [C] samo COUNT(*)   -> Ukupno: 46.38 ms | Speedup: 3.85x
+  Niti: 2
+    [B] omp for         -> Ukupno: 177.01 ms | Speedup: 1.01x
+    [C] omp task        -> Ukupno: 454.29 ms (Part: 0.24 ms, Join: 207.05 ms, Merge: 247.01 ms; taskova: 195, podijeljenih particija: 25) | Speedup: 0.39x
+    [C] samo COUNT(*)   -> Ukupno: 24.47 ms | Speedup: 7.30x
+  Niti: 4
+    [B] omp for         -> Ukupno: 521.67 ms | Speedup: 0.34x
+    [C] omp task        -> Ukupno: 507.22 ms (Part: 0.39 ms, Join: 198.97 ms, Merge: 307.86 ms; taskova: 351, podijeljenih particija: 32) | Speedup: 0.35x
+    [C] samo COUNT(*)   -> Ukupno: 13.93 ms | Speedup: 12.82x
+  Niti: 8
+    [B] omp for         -> Ukupno: 393.16 ms | Speedup: 0.45x
+    [C] omp task        -> Ukupno: 338.79 ms (Part: 0.39 ms, Join: 163.01 ms, Merge: 175.40 ms; taskova: 524, podijeljenih particija: 32) | Speedup: 0.53x
+    [C] samo COUNT(*)   -> Ukupno: 10.79 ms | Speedup: 16.54x
+
+=== EKSPERIMENT 5: SKALARNO vs. #pragma omp simd (VARIJANTA C) ===
+Scenario: Uniformni (1M x 5M)
+  Niti: 1, materijalizacija
+    skalarno -> Ukupno: 165.19 ms (Part: 18.06 ms, Join: 140.06 ms)
+    SIMD     -> Ukupno: 142.05 ms (Part: 29.89 ms, Join: 106.36 ms) | Ubrzanje: 1.16x
+  Niti: 1, samo COUNT(*)
+    skalarno -> Ukupno: 147.48 ms (Part: 17.78 ms, Join: 129.70 ms)
+    SIMD     -> Ukupno: 87.18 ms (Part: 26.87 ms, Join: 60.30 ms) | Ubrzanje: 1.69x
+  Niti: 8, materijalizacija
+    skalarno -> Ukupno: 43.17 ms (Part: 10.14 ms, Join: 27.05 ms)
+    SIMD     -> Ukupno: 47.00 ms (Part: 18.78 ms, Join: 22.25 ms) | Ubrzanje: 0.92x
+  Niti: 8, samo COUNT(*)
+    skalarno -> Ukupno: 36.15 ms (Part: 10.67 ms, Join: 25.47 ms)
+    SIMD     -> Ukupno: 30.94 ms (Part: 18.00 ms, Join: 12.93 ms) | Ubrzanje: 1.17x
+
+Scenario: Skewed / Zipfian 0.9 (30k x 120k)
+  Niti: 1, materijalizacija
+    skalarno -> Ukupno: 140.24 ms (Part: 0.45 ms, Join: 103.09 ms)
+    SIMD     -> Ukupno: 146.92 ms (Part: 0.52 ms, Join: 114.88 ms) | Ubrzanje: 0.95x
+  Niti: 1, samo COUNT(*)
+    skalarno -> Ukupno: 37.53 ms (Part: 0.42 ms, Join: 37.11 ms)
+    SIMD     -> Ukupno: 3.90 ms (Part: 0.49 ms, Join: 3.41 ms) | Ubrzanje: 9.62x
+  Niti: 8, materijalizacija
+    skalarno -> Ukupno: 83.50 ms (Part: 0.49 ms, Join: 50.36 ms)
+    SIMD     -> Ukupno: 79.87 ms (Part: 0.62 ms, Join: 46.47 ms) | Ubrzanje: 1.05x
+  Niti: 8, samo COUNT(*)
+    skalarno -> Ukupno: 8.50 ms (Part: 0.40 ms, Join: 8.09 ms)
+    SIMD     -> Ukupno: 1.38 ms (Part: 0.54 ms, Join: 0.83 ms) | Ubrzanje: 6.17x
+

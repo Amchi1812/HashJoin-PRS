@@ -36,7 +36,30 @@ add_executable(hash_join src/main.cpp
     include/verification.hpp
     include/seq_hash_join_open_addr.hpp
     include/parallel_shared_hash_join.hpp
-    include/parallel_partitioned_hash_join.hpp)
+    include/parallel_partitioned_hash_join.hpp
+    include/parallel_task_hash_join.hpp)
 
 # Povezivanje OpenMP-a
 target_link_libraries(hash_join PRIVATE OpenMP::OpenMP_CXX)
+
+# Korisnicki alat: spajanje dvije CSV tabele (src/join_tool.cpp)
+add_executable(hashjoin src/join_tool.cpp)
+target_link_libraries(hashjoin PRIVATE OpenMP::OpenMP_CXX)
+
+# Opciono: optimizacija za procesor na kojem se kompajlira (siri SIMD registri, npr. AVX2).
+# Ukljuciti sa: cmake -DNATIVE=ON ..   (rezultat se ne mora pokrenuti na drugom racunaru)
+option(NATIVE "Kompajliraj sa -march=native" OFF)
+if(NATIVE)
+    target_compile_options(hash_join PRIVATE -march=native)
+    target_compile_options(hashjoin PRIVATE -march=native)
+endif()
+
+# Opciono: izvjestaj kompajlera o vektorizovanim petljama (za eksperiment 5).
+option(VEC_REPORT "Ispisi koje petlje je kompajler vektorizovao" OFF)
+if(VEC_REPORT)
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(hash_join PRIVATE -fopt-info-vec-optimized)
+    else()
+        target_compile_options(hash_join PRIVATE -Rpass=loop-vectorize)
+    endif()
+endif()

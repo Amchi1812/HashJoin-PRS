@@ -69,6 +69,53 @@ hash-join-prs/
 │   ├── seq_hash_join_open_addr.hpp         # Sekvencijalni Hash Join (Open Addressing / Linear Probing)
 │   ├── parallel_shared_hash_join.hpp       # Varijanta A: OpenMP Shared Hash Table (lock-free atomic)
 │   ├── parallel_partitioned_hash_join.hpp  # Varijanta B: OpenMP Partitioned Radix Hash Join (64 particije)
+│   ├── parallel_task_hash_join.hpp         # Varijanta C: Radix Hash Join sa OpenMP taskovima (+ opcioni SIMD)
 │   └── verification.hpp                    # Automatska verifikacija ispravnosti rezultata
 └── src/
-    └── main.cpp                            # Pokretanje testova tačnosti i eksperimentalnih mjerenja
+    ├── main.cpp                            # Pokretanje testova tačnosti i eksperimentalnih mjerenja
+    └── join_tool.cpp                       # Korisnički alat hashjoin: spajanje dvije CSV tabele
+tools/
+└── generate_demo_data.py                   # Demo CSV tabele (kupci/narudžbe, korisnici/logovi, odjeli/zaposlenici)
+```
+
+---
+
+## 5. Nadogradnja: taskovi, SIMD i korisnički alat
+
+### 5.1. Izgradnja
+
+```bash
+mkdir -p build && cd build
+cmake -DCMAKE_BUILD_TYPE=Release ..
+cmake --build . -j
+./hash_join            # testovi tačnosti i eksperimenti 1–5
+./hashjoin --pomoc     # korisnički alat
+```
+
+Opcije: `-DNATIVE=ON` kompajlira za procesor na kojem se gradi (`-march=native`, širi SIMD registri), a `-DVEC_REPORT=ON` ispisuje koje je petlje kompajler vektorizovao.
+
+### 5.2. Varijanta C: OpenMP taskovi (`parallel_task_hash_join.hpp`)
+
+Particionisanje je isto kao u Varijanti B. Razlika je u fazi build/probe: umjesto `#pragma omp for schedule(dynamic, 1)` jedna nit pravi `#pragma omp task` za svaku particiju (najveće prve), a sve niti ih izvršavaju. Particija čiji je probe dio veći od dva komada (`max(4096, |S| / (8·p))` redova) dijeli probe na više manjih taskova; hash tabelu te particije tada istovremeno, samo čitajući, pretražuje više niti. To je odgovor na *load imbalance* iz scenarija 3B. Lokalni baferi su poravnati na 64 B (`alignas(64)`), da niti ne dijele keš liniju, a spajanje rezultata je paralelno.
+
+### 5.3. SIMD (`TaskJoinOptions::use_simd`)
+
+- hash vrijednosti se računaju jednom, u petlji `#pragma omp parallel for simd`, i nose kroz particionisanje;
+- lokalna tabela particije je *bucket-contiguous*: ključevi istog pretinca leže jedan do drugog u nizu `int64_t`, pa se ključ iz S poredi sa svim ključevima pretinca u petlji `#pragma omp simd reduction(+:hits)`.
+
+### 5.4. Eksperimenti 4 i 5 (`main.cpp`)
+
+- **Eksperiment 4:** `omp for` (B) naspram `omp task` (C), na uniformnom i Zipf skupu, uz varijantu koja samo broji parove (`COUNT(*)`).
+- **Eksperiment 5:** skalarna naspram SIMD Varijante C, sa materijalizacijom i bez nje.
+
+### 5.5. Korisnički alat `hashjoin`
+
+```bash
+python3 tools/generate_demo_data.py --izlaz demo
+./build/hashjoin demo/narudzbe.csv demo/kupci.csv --kljuc kupac_id --izlaz rezultat.csv
+./build/hashjoin demo/logovi.csv demo/korisnici.csv --kljuc korisnik_id --izlaz rezultat.csv
+./build/hashjoin demo/zaposlenici.csv demo/odjeli.csv --kljuc sifra_odjela --izlaz rezultat.csv
+./build/hashjoin demo/logovi.csv demo/logovi.csv --kljuc korisnik_id          # upozorenje: eksplozija rezultata
+```
+
+Prije spajanja alat izračuna tačan broj parova i procijeni veličinu rezultata, prijavi redove bez para, prazne ključeve i najčešće ključeve, te zaustavi spajanje kada bi rezultat prešao granicu (`--max-parova`, podrazumijevano 50 miliona). Zatim sam izabere algoritam iz projekta i objasni zašto: sekvencijalni za male tabele, Varijantu B za velike tabele sa ravnomjernim ključevima, Varijantu C kada jedan ključ nosi više posla nego što bi jedna nit trebala dobiti. Tekstualni ključevi se kodiraju rječnikom, a redovi sa praznim ključem se ne spajaju (kao `NULL` u SQL-u).
