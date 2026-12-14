@@ -17,9 +17,9 @@ private:
         const std::vector<Tuple>& R,
         const std::vector<Tuple>& S
     ) {
-        std::vector<JoinResult> expected = NestedLoopJoin::join(R, S);
+        JoinResults expected = NestedLoopJoin::join(R, S);
         JoinMetrics metrics;
-        std::vector<JoinResult> actual = SeqHashJoin::join(R, S, &metrics);
+        JoinResults actual = SeqHashJoin::join(R, S, &metrics);
 
         std::sort(expected.begin(), expected.end());
         std::sort(actual.begin(), actual.end());

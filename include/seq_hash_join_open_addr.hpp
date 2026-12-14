@@ -32,13 +32,13 @@ private:
     }
 
 public:
-    static std::vector<JoinResult> join(
+    static JoinResults join(
         const std::vector<Tuple>& R,
         const std::vector<Tuple>& S,
         JoinMetrics* metrics = nullptr
     ) {
         auto t_start = std::chrono::high_resolution_clock::now();
-        std::vector<JoinResult> results;
+        JoinResults results;
 
         if (R.empty() || S.empty()) {
             if (metrics) *metrics = JoinMetrics{};

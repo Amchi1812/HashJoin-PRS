@@ -7,7 +7,10 @@ Pokretanje (iz korijena projekta):
 
 Scenariji:
   kupci.csv x narudzbe.csv        uniformno, dio narudzbi nema kupca
-  korisnici.csv x logovi.csv      neravnomjerno (Zipf): nekoliko korisnika pravi vecinu zahtjeva
+  korisnici.csv x logovi.csv      neravnomjerno (Zipf): nekoliko korisnika pravi vecinu zahtjeva,
+                                  ali svaki log ima tacno jednog korisnika (1 par po redu)
+  ponude.csv x stavke.csv         neravnomjerno sa obje strane (Zipf): popularni proizvodi imaju
+                                  mnogo ponuda i mnogo stavki, pa jedan red daje stotine parova
   odjeli.csv x zaposlenici.csv    mali primjer sa tekstualnim kljucem (sifra odjela)
 """
 
@@ -69,7 +72,19 @@ def main():
     pisi(os.path.join(a.izlaz, "logovi.csv"), ["log_id", "korisnik_id", "stranica", "trajanje_ms"],
          ((i, biraj(), rng.choice(STRANICE), rng.randint(5, 2000)) for i in range(1, n_logova + 1)))
 
-    # 3) Odjeli x zaposlenici: mali primjer, tekstualni kljuc.
+    # 3) Ponude x stavke narudzbi: Zipf sa obje strane. Popularan proizvod ima mnogo
+    #    ponuda (razliciti prodavci) i mnogo stavki narudzbi, pa je rezultat
+    #    "svaka stavka sa svakom ponudom istog proizvoda" mnogo veci od ulaza.
+    #    Pune velicine daju oko 10 miliona parova (oko 340 MB CSV), sa --manje oko 100 hiljada.
+    n_proizvoda, n_ponuda, n_stavki = 5_000, 8_000 // k, 32_000 // k
+    biraj_p = zipf_sampler(n_proizvoda, 1.1, rng)
+    pisi(os.path.join(a.izlaz, "ponude.csv"), ["ponuda_id", "proizvod_id", "prodavac", "cijena_km"],
+         ((i, biraj_p(), f"prodavac{rng.randint(1, 300)}", round(rng.uniform(1, 300), 2))
+          for i in range(1, n_ponuda + 1)))
+    pisi(os.path.join(a.izlaz, "stavke.csv"), ["stavka_id", "proizvod_id", "kolicina"],
+         ((i, biraj_p(), rng.randint(1, 5)) for i in range(1, n_stavki + 1)))
+
+    # 4) Odjeli x zaposlenici: mali primjer, tekstualni kljuc.
     odjeli = [("RAZ", "Razvoj", "Sarajevo"), ("PRO", "Prodaja", "Mostar"),
               ("RAC", "Racunovodstvo", "Tuzla"), ("MAR", "Marketing", "Sarajevo")]
     pisi(os.path.join(a.izlaz, "odjeli.csv"), ["sifra_odjela", "naziv", "lokacija"], odjeli)

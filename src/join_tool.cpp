@@ -6,6 +6,14 @@
 // Alat prije spajanja analizira kljuceve (broj parova, nepoklopljeni redovi,
 // najcesci kljucevi), upozori ako bi rezultat bio ogroman, sam izabere
 // algoritam iz projekta i objasni zasto, pa zapise spojenu tabelu.
+//
+// Koriste se konacne verzije algoritama iz projekta (efikasan upis rezultata):
+//   sekvencijalni: SeqHashJoin sa efficient_write
+//   radix:         Varijanta B (omp for) sa efficient_write
+//   taskovi:       konacna Varijanta C (taskovi + SIMD + automatski izbor upisa)
+//
+// --json      ispisuje rezultat kao JSON (za graficki interfejs u folderu ui/)
+// --uporedi   pokrece sva tri algoritma (medijana od 3 mjerenja) i poredi vremena
 
 #include "types.hpp"
 #include "seq_hash_join.hpp"
@@ -254,19 +262,71 @@ void usage() {
         "  --kljuc-desno <kolona>   ako se kolona u desnoj tabeli zove drugacije\n"
         "  --izlaz <fajl.csv>       gdje zapisati rezultat (bez ovoga: samo izvjestaj)\n"
         "  --samo-broj              samo izracunaj broj parova (bez spajanja)\n"
+        "  --uporedi                pokreni sva tri algoritma i uporedi vremena (bez zapisa)\n"
         "  --niti <N>               broj niti (podrazumijevano: sve jezgre)\n"
         "  --algoritam <ime>        auto | sekvencijalni | radix | taskovi (podrazumijevano: auto)\n"
         "  --max-parova <N>         granica za upozorenje (podrazumijevano: 50000000)\n"
         "  --nastavi                nastavi i kada je rezultat iznad granice\n"
-        "  --razdvajac <znak>       razdvajac kolona (podrazumijevano: ,)\n";
+        "  --razdvajac <znak>       razdvajac kolona (podrazumijevano: ,)\n"
+        "  --json                   ispis u JSON formatu (za graficki interfejs)\n";
 }
+
+// ------------------------------------------------------------------ JSON
+
+std::string jstr(const std::string& s) {
+    std::string o = "\"";
+    for (const unsigned char c : s) {
+        switch (c) {
+        case '"': o += "\\\""; break;
+        case '\\': o += "\\\\"; break;
+        case '\n': o += "\\n"; break;
+        case '\r': o += "\\r"; break;
+        case '\t': o += "\\t"; break;
+        default:
+            if (c < 0x20) { char b[8]; std::snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+            else o += static_cast<char>(c);
+        }
+    }
+    return o + "\"";
+}
+
+std::string jnum(double x) {
+    std::ostringstream o;
+    o << std::fixed << std::setprecision(3) << x;
+    return o.str();
+}
+
+std::string jarr(const std::vector<std::string>& v) {
+    std::string o = "[";
+    for (size_t i = 0; i < v.size(); ++i) { if (i) o += ","; o += jstr(v[i]); }
+    return o + "]";
+}
+
+// ------------------------------------------------------------------ algoritmi
+
+const char* algo_label(const std::string& a) {
+    return a == "sekvencijalni" ? "sekvencijalni hash join (flat chaining)"
+         : a == "radix"         ? "particionisani radix hash join (varijanta B), 64 particije"
+                                : "radix hash join sa OpenMP taskovima i SIMD-om (varijanta C), 64 particije";
+}
+
+JoinResults run_join(const std::string& a, const std::vector<Tuple>& TL, const std::vector<Tuple>& TR, int threads) {
+    if (a == "sekvencijalni") return SeqHashJoin::join(TL, TR, nullptr, true);
+    if (a == "radix") return ParallelPartitionedHashJoin::join(TL, TR, threads, nullptr, 6, true);
+    TaskJoinOptions o;
+    o.use_simd = true;
+    o.auto_two_pass = true;
+    return ParallelTaskHashJoin::join(TL, TR, threads, nullptr, o);
+}
+
+struct CompareRow { std::string algo; double ms; uint64_t pairs; };
 
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> pos;
     std::string key, key_right, out_path, algo = "auto";
-    bool count_only = false, force = false;
+    bool count_only = false, force = false, json = false, compare = false;
     int threads = omp_get_max_threads();
     uint64_t max_pairs = 50'000'000;
     char delim = ',';
@@ -281,6 +341,8 @@ int main(int argc, char** argv) {
         else if (a == "--kljuc-desno") key_right = need("--kljuc-desno");
         else if (a == "--izlaz") out_path = need("--izlaz");
         else if (a == "--samo-broj") count_only = true;
+        else if (a == "--uporedi") compare = true;
+        else if (a == "--json") json = true;
         else if (a == "--niti") threads = std::max(1, std::atoi(need("--niti").c_str()));
         else if (a == "--algoritam") algo = need("--algoritam");
         else if (a == "--max-parova") max_pairs = std::strtoull(need("--max-parova").c_str(), nullptr, 10);
@@ -292,20 +354,22 @@ int main(int argc, char** argv) {
     }
     if (pos.size() != 2 || key.empty()) { usage(); return 1; }
     if (key_right.empty()) key_right = key;
-    if (algo != "auto" && algo != "sekvencijalni" && algo != "radix" && algo != "taskovi") {
-        std::cerr << "Nepoznat algoritam: " << algo << "\n";
+
+    auto fail = [&](const std::string& msg) {
+        if (json) std::cout << "{\"status\":\"greska\",\"poruka\":" << jstr(msg) << "}\n";
+        else std::cerr << "Greska: " << msg << "\n";
         return 1;
-    }
+    };
+    if (algo != "auto" && algo != "sekvencijalni" && algo != "radix" && algo != "taskovi")
+        return fail("Nepoznat algoritam: " + algo);
 
     using clock = std::chrono::high_resolution_clock;
+    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto t0 = clock::now();
 
     Table L, Rt;
     std::string err;
-    if (!load_csv(pos[0], key, delim, L, err) || !load_csv(pos[1], key_right, delim, Rt, err)) {
-        std::cerr << "Greska: " << err << "\n";
-        return 1;
-    }
+    if (!load_csv(pos[0], key, delim, L, err) || !load_csv(pos[1], key_right, delim, Rt, err)) return fail(err);
     std::vector<Tuple> TL, TR;
     const bool numeric = encode_keys(L, Rt, TL, TR);
     const auto t_load = clock::now();
@@ -320,105 +384,64 @@ int main(int argc, char** argv) {
     avg_l /= std::max<size_t>(1, L.lines.size());
     avg_r /= std::max<size_t>(1, Rt.lines.size());
     const double est_bytes = static_cast<double>(an.pairs) * (avg_l + avg_r + 1.0);
-
-    std::cout << "\n";
-    std::cout << "Lijeva tabela: " << L.path << "   " << group(L.lines.size()) << " redova\n";
-    std::cout << "Desna tabela:  " << Rt.path << "   " << group(Rt.lines.size()) << " redova\n";
-    std::cout << "Kljuc: " << key << (key_right != key ? " = " + key_right : "")
-              << (numeric ? "  (cijeli brojevi)" : "  (tekst, kodiran rjecnikom)") << "\n\n";
-
-    std::cout << "Analiza kljuceva\n";
-    std::cout << "  Razlicitih kljuceva: " << group(an.distinct_left) << " lijevo, " << group(an.distinct_right) << " desno\n";
-    std::cout << "  Ocekivani rezultat:  " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ")\n";
-    if (an.unmatched_left)
-        std::cout << "  ! " << group(an.unmatched_left) << " redova iz " << L.name << " nema par u " << Rt.name << "\n";
-    if (an.unmatched_right)
-        std::cout << "  ! " << group(an.unmatched_right) << " redova iz " << Rt.name << " nema par u " << L.name << "\n";
-    if (an.null_left || an.null_right)
-        std::cout << "  ! Prazan kljuc (NULL): " << group(an.null_left) << " lijevo, " << group(an.null_right)
-                  << " desno; takvi redovi se ne spajaju\n";
-
     const bool skewed = an.top_share > 1.0 / static_cast<double>(threads) && an.top_share > 0.05;
-    if (!an.hot.empty() && static_cast<double>(an.hot[0].pairs) >= 0.01 * static_cast<double>(an.pairs)) {
-        std::cout << (skewed ? "  ! Neravnomjerni kljucevi:" : "  Najcesci kljucevi:") << "\n";
-        for (const auto& h : an.hot) {
-            if (static_cast<double>(h.pairs) < 0.01 * static_cast<double>(an.pairs)) break;
-            std::cout << "      " << std::left << std::setw(14) << ("'" + h.text + "'") << std::right
-                      << group(h.left) << " x " << group(h.right) << " = " << group(h.pairs)
-                      << " parova (" << pct(static_cast<double>(h.pairs) / static_cast<double>(std::max<uint64_t>(1, an.pairs))) << ")\n";
-        }
-    }
-    if (!skewed && an.pairs > 0) std::cout << "  Kljucevi su ravnomjerno rasporedjeni\n";
-    std::cout << "\n";
-
-    if (an.pairs == 0) {
-        std::cout << "Nijedan kljuc se ne poklapa, rezultat bi bio prazan.\n";
-        return 0;
-    }
-    if (an.pairs > max_pairs && !count_only && !force) {
-        std::cout << "UPOZORENJE: rezultat bi imao " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ").\n"
-                  << "  Vjerovatno uzrok: kljuc koji se ponavlja u obje tabele (vidi najcesce kljuceve iznad).\n"
-                  << "  Spajanje NIJE pokrenuto. Mozete:\n"
-                  << "    --samo-broj   prebrojati parove bez pravljenja rezultata\n"
-                  << "    --nastavi     ipak napraviti cijeli rezultat\n";
-        return 2;
-    }
-
-    if (count_only) {
-        // Analiza vec zna tacan broj parova (zbir lijevo x desno po kljucu),
-        // pa za brojanje nije potrebno pravo spajanje.
-        std::cout << "Samo brojanje: rezultat bi imao " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ").\n"
-                  << "  Broj je izracunat iz analize kljuceva, bez pravljenja parova ("
-                  << fixed2(std::chrono::duration<double, std::milli>(t_an - t0).count()) << " ms ukupno).\n";
-        return 0;
-    }
 
     // ---------------- izbor algoritma ----------------
     const size_t build_rows = std::min(TL.size(), TR.size());
     std::string chosen = algo, reason;
     if (algo == "auto") {
-        if (build_rows < 20000 || threads == 1) {
+        // Mala tabela sama po sebi nije dovoljna: ako se kljucevi ponavljaju u obje
+        // tabele, i mala tabela moze dati milione parova, pa se paralelizam isplati.
+        if ((build_rows < 20000 && an.pairs < 1'000'000) || threads == 1) {
             chosen = "sekvencijalni";
-            reason = threads == 1 ? "jedna nit" : "mala tabela, paralelizam se ne isplati";
+            reason = threads == 1 ? "jedna nit" : "mala tabela i malo parova, paralelizam se ne isplati";
         } else if (skewed) {
             chosen = "taskovi";
             reason = "jedan kljuc nosi " + pct(an.top_share) + " posla, vruce particije se dijele na vise niti";
         } else {
             chosen = "radix";
-            reason = "velika tabela, ravnomjerni kljucevi: particije staju u L2 kes";
+            reason = "velika tabela, ravnomjerni kljucevi: particije staju u kes, a taskovi ovdje nemaju sta popraviti";
         }
     } else {
         reason = "izabrano rucno";
     }
 
-    const char* label = chosen == "sekvencijalni" ? "sekvencijalni hash join (flat chaining)"
-                      : chosen == "radix"         ? "particionisani radix hash join (varijanta B), 64 particije"
-                                                  : "radix hash join sa OpenMP taskovima (varijanta C), 64 particije";
-    std::cout << "Izabrana metoda: " << label << (chosen == "sekvencijalni" ? "" : ", " + std::to_string(threads) + " niti") << "\n"
-              << "  (razlog: " << reason << ")\n";
+    // Status: ok | prazno | upozorenje | samo_broj | poredjenje
+    std::string status = "ok";
+    if (an.pairs == 0) status = "prazno";
+    else if (count_only) status = "samo_broj";
+    else if (an.pairs > max_pairs && !force) status = "upozorenje";
+    else if (compare) status = "poredjenje";
 
-    // ---------------- spajanje ----------------
-    const auto tj0 = clock::now();
-    std::vector<JoinResult> res;
+    // ---------------- spajanje / poredjenje ----------------
+    JoinResults res;
     uint64_t found = 0;
-    if (chosen == "sekvencijalni") {
-        res = SeqHashJoin::join(TL, TR);
+    double join_ms = 0, write_ms = 0;
+    std::vector<CompareRow> cmp;
+    if (status == "ok") {
+        const auto tj0 = clock::now();
+        res = run_join(chosen, TL, TR, threads);
         found = res.size();
-    } else if (chosen == "radix") {
-        res = ParallelPartitionedHashJoin::join(TL, TR, threads, nullptr, 6);
-        found = res.size();
-    } else {
-        res = ParallelTaskHashJoin::join(TL, TR, threads, nullptr, TaskJoinOptions{});
-        found = res.size();
+        join_ms = ms(tj0, clock::now());
+    } else if (status == "poredjenje") {
+        for (const std::string a : {"sekvencijalni", "radix", "taskovi"}) {
+            std::vector<double> t;
+            uint64_t n = 0;
+            for (int r = 0; r < 3; ++r) {
+                const auto a0 = clock::now();
+                n = run_join(a, TL, TR, threads).size();
+                t.push_back(ms(a0, clock::now()));
+            }
+            std::sort(t.begin(), t.end());
+            cmp.push_back({a, t[1], n});
+        }
     }
-    const auto tj1 = clock::now();
 
     // ---------------- zapis rezultata ----------------
-    double write_ms = 0;
-    if (!out_path.empty()) {
+    if (status == "ok" && !out_path.empty()) {
         const auto tw0 = clock::now();
         std::FILE* f = std::fopen(out_path.c_str(), "wb");
-        if (!f) { std::cerr << "Ne mogu pisati u " << out_path << "\n"; return 1; }
+        if (!f) return fail("Ne mogu pisati u " + out_path);
         std::vector<char> buf(1 << 22);
         std::setvbuf(f, buf.data(), _IOFBF, buf.size());
 
@@ -447,14 +470,110 @@ int main(int argc, char** argv) {
             std::fputc('\n', f);
         }
         std::fclose(f);
-        write_ms = std::chrono::duration<double, std::milli>(clock::now() - tw0).count();
+        write_ms = ms(tw0, clock::now());
     }
 
-    auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    // ---------------- JSON ispis ----------------
+    if (json) {
+        std::ostringstream o;
+        auto table_json = [&](const Table& t) {
+            return std::string("{\"putanja\":") + jstr(t.path) + ",\"ime\":" + jstr(t.name) +
+                   ",\"redova\":" + std::to_string(t.lines.size()) + ",\"kolone\":" + jarr(t.header) + "}";
+        };
+        o << "{\"status\":" << jstr(status)
+          << ",\"lijeva\":" << table_json(L) << ",\"desna\":" << table_json(Rt)
+          << ",\"kljuc\":" << jstr(key) << ",\"kljuc_desno\":" << jstr(key_right)
+          << ",\"numericki\":" << (numeric ? "true" : "false")
+          << ",\"niti\":" << threads << ",\"max_parova\":" << max_pairs
+          << ",\"analiza\":{\"parova\":" << an.pairs
+          << ",\"razlicitih_lijevo\":" << an.distinct_left << ",\"razlicitih_desno\":" << an.distinct_right
+          << ",\"bez_para_lijevo\":" << an.unmatched_left << ",\"bez_para_desno\":" << an.unmatched_right
+          << ",\"null_lijevo\":" << an.null_left << ",\"null_desno\":" << an.null_right
+          << ",\"procjena_bajta\":" << jnum(est_bytes) << ",\"udio_najjaceg\":" << jnum(an.top_share)
+          << ",\"neravnomjerno\":" << (skewed ? "true" : "false") << ",\"najcesci\":[";
+        for (size_t i = 0; i < an.hot.size(); ++i) {
+            const auto& h = an.hot[i];
+            o << (i ? "," : "") << "{\"kljuc\":" << jstr(h.text) << ",\"lijevo\":" << h.left
+              << ",\"desno\":" << h.right << ",\"parova\":" << h.pairs << "}";
+        }
+        o << "]},\"algoritam\":{\"ime\":" << jstr(chosen) << ",\"opis\":" << jstr(algo_label(chosen))
+          << ",\"razlog\":" << jstr(reason) << "}"
+          << ",\"vremena_ms\":{\"ucitavanje\":" << jnum(ms(t0, t_load)) << ",\"analiza\":" << jnum(ms(t_load, t_an))
+          << ",\"spajanje\":" << jnum(join_ms) << ",\"zapis\":" << jnum(write_ms) << "}"
+          << ",\"pronadjeno\":" << found << ",\"izlaz\":" << jstr(status == "ok" ? out_path : "")
+          << ",\"poredjenje\":[";
+        for (size_t i = 0; i < cmp.size(); ++i)
+            o << (i ? "," : "") << "{\"algoritam\":" << jstr(cmp[i].algo) << ",\"opis\":" << jstr(algo_label(cmp[i].algo))
+              << ",\"ms\":" << jnum(cmp[i].ms) << ",\"parova\":" << cmp[i].pairs << "}";
+        o << "]}\n";
+        std::cout << o.str();
+        return status == "upozorenje" ? 2 : 0;
+    }
+
+    // ---------------- tekstualni ispis ----------------
+    std::cout << "\n";
+    std::cout << "Lijeva tabela: " << L.path << "   " << group(L.lines.size()) << " redova\n";
+    std::cout << "Desna tabela:  " << Rt.path << "   " << group(Rt.lines.size()) << " redova\n";
+    std::cout << "Kljuc: " << key << (key_right != key ? " = " + key_right : "")
+              << (numeric ? "  (cijeli brojevi)" : "  (tekst, kodiran rjecnikom)") << "\n\n";
+
+    std::cout << "Analiza kljuceva\n";
+    std::cout << "  Razlicitih kljuceva: " << group(an.distinct_left) << " lijevo, " << group(an.distinct_right) << " desno\n";
+    std::cout << "  Ocekivani rezultat:  " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ")\n";
+    if (an.unmatched_left)
+        std::cout << "  ! " << group(an.unmatched_left) << " redova iz " << L.name << " nema par u " << Rt.name << "\n";
+    if (an.unmatched_right)
+        std::cout << "  ! " << group(an.unmatched_right) << " redova iz " << Rt.name << " nema par u " << L.name << "\n";
+    if (an.null_left || an.null_right)
+        std::cout << "  ! Prazan kljuc (NULL): " << group(an.null_left) << " lijevo, " << group(an.null_right)
+                  << " desno; takvi redovi se ne spajaju\n";
+    if (!an.hot.empty() && static_cast<double>(an.hot[0].pairs) >= 0.01 * static_cast<double>(an.pairs)) {
+        std::cout << (skewed ? "  ! Neravnomjerni kljucevi:" : "  Najcesci kljucevi:") << "\n";
+        for (const auto& h : an.hot) {
+            if (static_cast<double>(h.pairs) < 0.01 * static_cast<double>(an.pairs)) break;
+            std::cout << "      " << std::left << std::setw(14) << ("'" + h.text + "'") << std::right
+                      << group(h.left) << " x " << group(h.right) << " = " << group(h.pairs)
+                      << " parova (" << pct(static_cast<double>(h.pairs) / static_cast<double>(std::max<uint64_t>(1, an.pairs))) << ")\n";
+        }
+    }
+    if (!skewed && an.pairs > 0) std::cout << "  Kljucevi su ravnomjerno rasporedjeni\n";
+    std::cout << "\n";
+
+    if (status == "prazno") {
+        std::cout << "Nijedan kljuc se ne poklapa, rezultat bi bio prazan.\n";
+        return 0;
+    }
+    if (status == "samo_broj") {
+        // Analiza vec zna tacan broj parova (zbir lijevo x desno po kljucu),
+        // pa za brojanje nije potrebno pravo spajanje.
+        std::cout << "Samo brojanje: rezultat bi imao " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ").\n"
+                  << "  Broj je izracunat iz analize kljuceva, bez pravljenja parova ("
+                  << fixed2(ms(t0, t_an)) << " ms ukupno).\n";
+        return 0;
+    }
+    if (status == "upozorenje") {
+        std::cout << "UPOZORENJE: rezultat bi imao " << group(an.pairs) << " redova (~" << human_bytes(est_bytes) << ").\n"
+                  << "  Vjerovatno uzrok: kljuc koji se ponavlja u obje tabele (vidi najcesce kljuceve iznad).\n"
+                  << "  Spajanje NIJE pokrenuto. Mozete:\n"
+                  << "    --samo-broj   prebrojati parove bez pravljenja rezultata\n"
+                  << "    --nastavi     ipak napraviti cijeli rezultat\n";
+        return 2;
+    }
+    if (status == "poredjenje") {
+        std::cout << "Poredjenje algoritama (" << threads << " niti, medijana od 3 mjerenja):\n";
+        for (const auto& c : cmp)
+            std::cout << "  " << std::left << std::setw(15) << c.algo << std::right << fixed2(c.ms) << " ms  ("
+                      << group(c.pairs) << " parova)  " << fixed2(cmp[0].ms / c.ms) << "x u odnosu na sekvencijalni\n";
+        std::cout << "  Automatski izbor bi bio: " << chosen << " (" << reason << ")\n";
+        return 0;
+    }
+
+    std::cout << "Izabrana metoda: " << algo_label(chosen) << (chosen == "sekvencijalni" ? "" : ", " + std::to_string(threads) + " niti") << "\n"
+              << "  (razlog: " << reason << ")\n";
     std::cout << "\nGotovo. Pronadjeno " << group(found) << " parova.\n";
     std::cout << "  Ucitavanje:  " << fixed2(ms(t0, t_load)) << " ms\n";
     std::cout << "  Analiza:     " << fixed2(ms(t_load, t_an)) << " ms\n";
-    std::cout << "  Spajanje:    " << fixed2(ms(tj0, tj1)) << " ms\n";
+    std::cout << "  Spajanje:    " << fixed2(join_ms) << " ms\n";
     if (write_ms > 0) std::cout << "  Zapis:       " << fixed2(write_ms) << " ms  -> " << out_path << "\n";
     else std::cout << "  (rezultat nije zapisan; dodajte --izlaz rezultat.csv)\n";
     return 0;

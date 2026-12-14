@@ -5,8 +5,8 @@
 
 class NestedLoopJoin {
 public:
-    static std::vector<JoinResult> join(const std::vector<Tuple>& R, const std::vector<Tuple>& S) {
-        std::vector<JoinResult> results;
+    static JoinResults join(const std::vector<Tuple>& R, const std::vector<Tuple>& S) {
+        JoinResults results;
 
         for (const auto& r : R) {
             for (const auto& s : S) {
